@@ -1,0 +1,369 @@
+#!/usr/bin/env bash
+#
+# childguard — controle parental de PC por SSH (CLI controlador)
+#
+# Roda no PC dos pais (aqui: WSL). Lê perfis de ~/.config/childguard/children.conf
+# e conversa com o host de cada criança por SSH. Genérico: nenhum nome/host fixo.
+#
+# Uso:  childguard <perfil> <comando> [args]
+#       childguard list | help | version | --all <comando>
+#
+set -euo pipefail
+
+CG_VERSION="0.1.0"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/childguard"
+CONFIG_FILE="$CONFIG_DIR/children.conf"
+
+# Diretório-fonte (para achar o payload do agente em install/update)
+SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+CG_ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"   # .../childguard
+AGENT_DIR="$CG_ROOT/agent"
+
+AGENT_BIN_REMOTE="/usr/local/sbin/childguard-agent"
+
+# ---- saída --------------------------------------------------------------
+if [ -t 1 ]; then
+  C_RESET=$'\e[0m'; C_DIM=$'\e[2m'; C_B=$'\e[1m'
+  C_GREEN=$'\e[32m'; C_RED=$'\e[31m'; C_YEL=$'\e[33m'; C_CYAN=$'\e[36m'
+else
+  C_RESET=; C_DIM=; C_B=; C_GREEN=; C_RED=; C_YEL=; C_CYAN=
+fi
+info(){ printf '%s\n' "$*"; }
+warn(){ printf '%saviso:%s %s\n' "$C_YEL" "$C_RESET" "$*" >&2; }
+die(){  printf '%serro:%s %s\n'  "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
+
+# ---- config / perfis ----------------------------------------------------
+# Formato de children.conf (campos separados por espaço):
+#   <perfil>  <ssh_host>  <usuario_remoto>  [uid_opcional]
+# Linhas em branco e iniciadas por # são ignoradas.
+
+P_HOST=""; P_USER=""; P_UID=""
+
+ensure_config(){
+  [ -f "$CONFIG_FILE" ] && return 0
+  die "config não encontrada: $CONFIG_FILE
+Crie-a com uma linha por criança, ex.:
+  ${C_DIM}matias   satelite   matias${C_RESET}
+(veja examples/children.conf)"
+}
+
+# imprime os nomes de perfis, um por linha
+list_profiles(){
+  ensure_config
+  awk 'NF && $1 !~ /^#/ {print $1}' "$CONFIG_FILE"
+}
+
+# resolve um perfil -> P_HOST/P_USER/P_UID. uid é opcional.
+resolve_profile(){
+  local want="$1" found=""
+  ensure_config
+  while read -r name host user uid _rest; do
+    case "$name" in ''|\#*) continue;; esac
+    if [ "$name" = "$want" ]; then
+      P_HOST="$host"; P_USER="${user:-$name}"; P_UID="${uid:-}"; found=1; break
+    fi
+  done < "$CONFIG_FILE"
+  [ -n "$found" ] || die "perfil desconhecido: '$want' (veja: childguard list)"
+  [ -n "$P_HOST" ] || die "perfil '$want' sem ssh_host em $CONFIG_FILE"
+}
+
+is_profile(){ list_profiles | grep -qx "$1"; }
+
+default_profile(){
+  local ps; ps=$(list_profiles)
+  [ "$(printf '%s\n' "$ps" | grep -c .)" = 1 ] && printf '%s' "$ps"
+}
+
+# ---- ssh ----------------------------------------------------------------
+SSH_OPTS=(-o ConnectTimeout=10 -o BatchMode=yes)
+
+cg_ssh(){           # cg_ssh <host> <cmd...>   (não-interativo; -n p/ não consumir stdin do script)
+  local host="$1"; shift
+  ssh -n "${SSH_OPTS[@]}" "$host" "$@"
+}
+cg_ssh_tty(){       # cg_ssh_tty <host> <cmd...> (interativo, p/ sudo)
+  local host="$1"; shift
+  ssh -t -o ConnectTimeout=10 "$host" "$@"
+}
+
+# chama o agente no host via sudo NOPASSWD (após install)
+agent_call(){
+  local a q=""
+  for a in "$@"; do q+=" $(printf %q "$a")"; done
+  cg_ssh "$P_HOST" "sudo -n $AGENT_BIN_REMOTE$q"
+}
+agent_installed(){ cg_ssh "$P_HOST" "test -x $AGENT_BIN_REMOTE" 2>/dev/null; }
+need_agent(){ agent_installed || die "agente não instalado em $P_HOST — rode: childguard $CURRENT_PROFILE install"; }
+
+# ---- status -------------------------------------------------------------
+# Sonda remota: emite key=value. Usa o agente se instalado (dados de uso),
+# senão cai num probe python3 read-only (sessão/ociosidade).
+read -r -d '' STATUS_PROBE_PY <<'PY' || true
+import json, subprocess, sys
+u = sys.argv[1] if len(sys.argv) > 1 else ""
+def emit(k, v): print("%s=%s" % (k, v))
+def run(*a):
+    try: return subprocess.check_output(a, text=True).strip()
+    except Exception: return ""
+try:
+    sess = json.loads(run("loginctl","list-sessions","-o","json"))
+except Exception:
+    sess = []
+mine = [s for s in sess if s.get("user") == u]
+phys = [s for s in mine if s.get("seat")] or mine
+if not phys:
+    emit("logged_in","no")
+    ll = "-"
+    for line in run("last","-n","5",u).splitlines():
+        if line.startswith(u + " ") or line.startswith(u + "\t"):
+            ll = line; break
+    emit("last_login", ll)
+    sys.exit(0)
+phys.sort(key=lambda s: (s.get("state")=="active", not s.get("idle", False)), reverse=True)
+s = phys[0]; sid = str(s.get("session"))
+def prop(p): return run("loginctl","show-session",sid,"-p",p,"--value")
+emit("logged_in","yes")
+emit("session_id", sid)
+emit("seat", s.get("seat") or "-")
+emit("tty", s.get("tty") or "-")
+emit("type", prop("Type") or "-")
+emit("state", s.get("state") or prop("State") or "-")
+emit("active", "yes" if prop("Active")=="yes" else "no")
+emit("idle", "yes" if prop("IdleHint")=="yes" else "no")
+emit("login_time", prop("Timestamp") or "-")
+PY
+
+remote_status(){    # remote_status <host> <user> -> key=value (sessão, read-only; usa stdin p/ o heredoc)
+  local host="$1" user="$2"
+  ssh "${SSH_OPTS[@]}" "$host" "python3 - $(printf %q "$user")" <<PY
+$STATUS_PROBE_PY
+PY
+}
+
+# Mescla dados de uso/limite do agente, se instalado (Marco 2+). Silencioso se ausente.
+remote_usage(){     # remote_usage <host> <user> -> key=value (uso) | vazio
+  local host="$1" user="$2"
+  cg_ssh "$host" "sudo -n $AGENT_BIN_REMOTE usage $(printf %q "$user") 2>/dev/null || true"
+}
+
+render_status(){    # render_status <perfil> ; lê assoc S
+  local profile="$1"
+  local li="${S[logged_in]:-no}"
+  printf '%s%s%s  ' "$C_B" "$profile" "$C_RESET"
+  printf '%s(%s)%s\n' "$C_DIM" "${P_USER}@${P_HOST}" "$C_RESET"
+  if [ "$li" != "yes" ]; then
+    printf '  sessão:   %snão logado%s\n' "$C_DIM" "$C_RESET"
+    [ -n "${S[last_login]:-}" ] && [ "${S[last_login]}" != "-" ] && \
+      printf '  último:   %s\n' "${S[last_login]}"
+    return
+  fi
+  local act="${S[active]:-?}" idle="${S[idle]:-?}" estado
+  if [ "$act" = yes ] && [ "$idle" = no ]; then
+    estado="${C_GREEN}em uso${C_RESET}"
+  elif [ "$act" = yes ] && [ "$idle" = yes ]; then
+    estado="${C_YEL}logado (ocioso)${C_RESET}"
+  else
+    estado="${C_DIM}logado (sessão em 2º plano)${C_RESET}"
+  fi
+  printf '  sessão:   %s\n' "$estado"
+  printf '  login:    %s\n' "${S[login_time]:--}"
+  printf '  detalhe:  %s, seat=%s tty=%s sessão=%s\n' \
+    "${S[type]:--}" "${S[seat]:--}" "${S[tty]:--}" "${S[session_id]:--}"
+  # campos vindos só do agente (Marco 2+)
+  if [ -n "${S[used_min_today]:-}" ]; then
+    printf '  uso hoje: %s/%s min  (restam %s)\n' \
+      "${S[used_min_today]}" "${S[limit_min]:-∞}" "${S[remaining_min]:--}"
+    printf '  janela:   %s   enforcement=%s\n' \
+      "${S[window_now]:--}" "${S[enforce]:--}"
+  else
+    printf '  %suso acumulado/limites: disponível após instalar o agente (childguard %s install)%s\n' \
+      "$C_DIM" "$profile" "$C_RESET"
+  fi
+}
+
+cmd_status(){
+  local profile="$1"
+  local raw; raw="$(remote_status "$P_HOST" "$P_USER")" \
+    || die "não consegui consultar $P_HOST (ssh $P_HOST funciona?)"
+  declare -A S
+  while IFS='=' read -r k v; do [ -n "$k" ] && S["$k"]="$v"; done <<<"$raw"
+  # mescla uso/limites do agente (silencioso se não instalado)
+  local usage; usage="$(remote_usage "$P_HOST" "$P_USER" 2>/dev/null || true)"
+  while IFS='=' read -r k v; do [ -n "$k" ] && S["$k"]="$v"; done <<<"$usage"
+  render_status "$profile"
+}
+
+# ---- comandos simples ---------------------------------------------------
+cmd_off(){   # hibernar (equivale ao satoff)
+  info "hibernando $P_HOST ..."
+  cg_ssh_tty "$P_HOST" "sudo systemctl hibernate"
+}
+cmd_ssh(){   cg_ssh_tty "$P_HOST" "${@:-}"; }
+
+# ---- comandos de política (via agente) ----------------------------------
+cmd_hours(){
+  need_agent
+  case "${1:-show}" in
+    show|"") info "Horários permitidos (${CURRENT_PROFILE}):"; agent_call hours "$P_USER" ;;
+    set) shift; [ $# -ge 2 ] || die "uso: hours set <dia> <HH:MM-HH:MM ...|off|all>
+  dia: mon|tue|wed|thu|fri|sat|sun|all"
+         agent_call hours "$P_USER" "$@" && info "horário atualizado." ;;
+    *) die "uso: hours [show | set <dia> <janela...>]" ;;
+  esac
+}
+cmd_limit(){
+  need_agent
+  case "${1:-show}" in
+    show|"") agent_call limit "$P_USER" ;;
+    set) [ -n "${2:-}" ] || die "uso: limit set <minutos>  (0 = sem limite)"
+         agent_call limit "$P_USER" "$2" && info "limite diário: $2 min" ;;
+    *) die "uso: limit [show | set <minutos>]" ;;
+  esac
+}
+cmd_bonus(){  need_agent; [ -n "${1:-}" ] || die "uso: bonus <minutos>"; agent_call bonus "$P_USER" "$1"; }
+cmd_lock(){   need_agent; agent_call lock   "$P_USER" >/dev/null && info "tela travada em $P_HOST."; }
+cmd_unlock(){ need_agent; agent_call unlock "$P_USER" >/dev/null && info "liberado (enforcement segue ativo)."; }
+cmd_pause(){  need_agent; agent_call pause  "$P_USER" "${1:-30}"; }
+cmd_resume(){ need_agent; agent_call resume "$P_USER" >/dev/null && info "enforcement retomado."; }
+cmd_enforce(){ need_agent; agent_call enforce "$P_USER" "${1:-}"; }
+cmd_policy(){ need_agent; agent_call policy "$P_USER"; }
+
+# ---- comandos de filtro web (via agente) --------------------------------
+cmd_dns(){ need_agent; agent_call dns "$@"; }
+cmd_web(){ need_agent
+  case "${1:-status}" in
+    status|"") agent_call dns status ;;
+    off|disable) agent_call dns disable ;;
+    on|enable)   agent_call dns enable ;;
+    reset)     agent_call webreset "$P_USER" ;;
+    *) die "uso: web [status|on|off|reset]" ;;
+  esac
+}
+cmd_block(){ need_agent; [ -n "${1:-}" ] || die "uso: block <dominio>"; agent_call block "$P_USER" "$1"; }
+cmd_allow(){ need_agent; [ -n "${1:-}" ] || die "uso: allow <dominio>"; agent_call allow "$P_USER" "$1"; }
+cmd_category(){ need_agent
+  [ $# -ge 2 ] || die "uso: category <social|games|streaming> <allow|block|schedule [HH:MM-HH:MM ...]>"
+  agent_call category "$P_USER" "$@"; }
+
+# ---- monitoramento / relatórios (via agente) ----------------------------
+cmd_report(){ need_agent; agent_call report "$P_USER" "${1:-today}"; }
+cmd_logs(){   need_agent; agent_call logs "${1:-}"; }
+cmd_watch(){  need_agent
+  while true; do
+    clear 2>/dev/null || printf '\033c'
+    printf '%s  (atualiza a cada 5s — Ctrl-C p/ sair)\n\n' "$(date '+%H:%M:%S')"
+    cmd_status "$CURRENT_PROFILE"
+    sleep 5
+  done
+}
+
+# ---- help ---------------------------------------------------------------
+cmd_help(){
+cat <<EOF
+${C_B}childguard${C_RESET} v$CG_VERSION — controle parental de PC por SSH
+
+${C_B}uso:${C_RESET}
+  childguard <perfil> <comando> [args]
+  childguard list | help | version
+  childguard --all <comando>
+
+${C_B}comandos por perfil:${C_RESET}
+  status                 resumo: logado?, em uso/ocioso, uso/limites
+  install | update       publica/atualiza o agente no host (pede senha sudo 1x)
+  uninstall              remove o agente do host
+  off                    hibernar o host
+  ssh [cmd]              shell/cmd no host
+
+  ${C_B}tempo & horário:${C_RESET}
+  hours [show|set <dia> <HH:MM-HH:MM ...|off|all>]   janelas permitidas
+  limit [show|set <min>]                            limite diário (0=sem limite)
+  bonus <min>                                       tempo extra só hoje
+  lock | unlock                                     travar / liberar a tela agora
+  pause [min] | resume                              suspender / retomar enforcement
+  enforce <on|observe|off>                          modo de enforcement
+  policy                                            mostra a política (JSON)
+
+  ${C_B}filtro web:${C_RESET}
+  web [status]                                      resumo do filtro
+  web off | on                                      desativar / reativar o filtro (rápido)
+  dns install | status | disable | enable | uninstall | harden | update-lists
+  block <dominio> | allow <dominio>                 bloquear / liberar site
+  category <social|games|streaming> <allow|block|schedule [HH:MM-HH:MM ...]>
+
+  ${C_B}monitoramento:${C_RESET}
+  report [today|week]                               uso, top sites, apps, logins
+  logs [N]                                          últimas N linhas do agente
+  watch                                             status ao vivo (5s)
+
+${C_B}config:${C_RESET} $CONFIG_FILE
+  uma linha por criança:  ${C_DIM}<perfil> <ssh_host> <usuario_remoto> [uid]${C_RESET}
+EOF
+}
+
+# ---- dispatch -----------------------------------------------------------
+CURRENT_PROFILE=""
+run_for_profile(){
+  local profile="$1"; shift
+  CURRENT_PROFILE="$profile"
+  resolve_profile "$profile"
+  local sub="${1:-status}"; [ $# -gt 0 ] && shift || true
+  case "$sub" in
+    status)            cmd_status "$profile" ;;
+    off)               cmd_off ;;
+    ssh)               cmd_ssh "$@" ;;
+    install)           cmd_install "$profile" install ;;
+    update)            cmd_update "$profile" ;;
+    uninstall)         cmd_uninstall "$profile" ;;
+    hours)             cmd_hours "$@" ;;
+    limit)             cmd_limit "$@" ;;
+    bonus)             cmd_bonus "$@" ;;
+    lock)              cmd_lock ;;
+    unlock)            cmd_unlock ;;
+    pause)             cmd_pause "$@" ;;
+    resume)            cmd_resume ;;
+    enforce)           cmd_enforce "$@" ;;
+    policy)            cmd_policy ;;
+    dns)               cmd_dns "$@" ;;
+    web)               cmd_web "$@" ;;
+    block)             cmd_block "$@" ;;
+    allow)             cmd_allow "$@" ;;
+    category)          cmd_category "$@" ;;
+    report)            cmd_report "$@" ;;
+    logs)              cmd_logs "$@" ;;
+    watch)             cmd_watch ;;
+    *) die "comando desconhecido: '$sub' (veja: childguard help)";;
+  esac
+}
+
+main(){
+  [ $# -eq 0 ] && { cmd_help; exit 0; }
+  case "$1" in
+    list)              list_profiles; exit 0;;
+    help|-h|--help)    cmd_help; exit 0;;
+    version|--version) info "childguard v$CG_VERSION"; exit 0;;
+    --all)
+      shift; [ $# -gt 0 ] || die "uso: childguard --all <comando>"
+      local p rc=0
+      while read -r p; do
+        printf '%s── %s ──%s\n' "$C_CYAN" "$p" "$C_RESET"
+        run_for_profile "$p" "$@" || rc=1
+      done < <(list_profiles)
+      exit $rc;;
+  esac
+  # primeiro token: perfil, ou subcomando sobre o perfil default
+  if is_profile "$1"; then
+    run_for_profile "$@"
+  else
+    local def; def="$(default_profile || true)"
+    [ -n "$def" ] || die "informe o perfil: childguard <perfil> $1   (veja: childguard list)"
+    run_for_profile "$def" "$@"
+  fi
+}
+
+# cmd_install vive em arquivo separado p/ legibilidade; carrega se presente
+INSTALL_LIB="$CG_ROOT/cli/_install.sh"
+if [ -f "$INSTALL_LIB" ]; then . "$INSTALL_LIB"; else
+  cmd_install(){ die "instalador ($INSTALL_LIB) ausente"; }
+fi
+
+main "$@"

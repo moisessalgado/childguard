@@ -1,0 +1,1162 @@
+#!/usr/bin/env python3
+# childguard-agent — motor de enforcement (roda como root no host da criança)
+#
+# Invocado por:
+#   - systemd timer, a cada minuto:        childguard-agent tick
+#   - controlador via sudo, sob demanda:    sudo -n childguard-agent usage|status|lock|unlock <user>
+#
+# Política por usuário em /etc/childguard/profiles/<user>.json
+# Estado por usuário/dia em /var/lib/childguard/<user>/state/usage-AAAA-MM-DD.json
+#
+import json, os, sys, time, subprocess, glob
+from datetime import datetime, timedelta
+
+try:                       # saída por linha mesmo via pipe/ssh (evita perder prints)
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+ETC      = "/etc/childguard"
+PROFILES = os.path.join(ETC, "profiles")
+LIB      = "/var/lib/childguard"
+LOGDIR   = "/var/log/childguard"
+DAYS     = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+MAX_TICK_GAP = 90            # seg: teto por tick (evita salto após boot/suspensão)
+
+# ---- filtro web (Marco 3) ---------------------------------------------------
+CG_DNSDIR       = os.path.join(ETC, "dnsmasq")
+DNS_BASE        = os.path.join(CG_DNSDIR, "00-childguard-base.conf")
+DNS_DYN         = os.path.join(CG_DNSDIR, "10-childguard-dynamic.conf")
+DNS_LOG         = os.path.join(LOGDIR, "dns.log")
+DNSMASQ_SVC     = "childguard-dnsmasq.service"
+DNSMASQ_UNIT    = "/etc/systemd/system/" + DNSMASQ_SVC
+DNSMASQ_BIN     = "/usr/sbin/dnsmasq"
+RESOLVED_DROPIN = "/etc/systemd/resolved.conf.d/childguard.conf"
+BLOCKLIST_DIR   = os.path.join(LIB, "blocklists")
+ADULT_RAW       = os.path.join(BLOCKLIST_DIR, "adult-raw.hosts")
+ADULT_EFF       = os.path.join(BLOCKLIST_DIR, "adult.hosts")
+CAT_STATE       = os.path.join(LIB, "dns-categories.state")
+NFT_FILE        = os.path.join(ETC, "childguard.nft")
+NFT_UNIT        = "/etc/systemd/system/childguard-nft.service"
+DNS_DISABLED    = os.path.join(ETC, "dns.disabled")
+FF_POLICY       = "/etc/firefox/policies/policies.json"
+CHROME_POLICY   = "/etc/opt/chrome/policies/managed/childguard.json"
+CHROMIUM_POLICY = "/etc/chromium/policies/managed/childguard.json"
+
+UPSTREAM_DNS    = ["1.1.1.3", "1.0.0.3"]   # Cloudflare for Families (malware + adulto)
+BLOCKLIST_URL   = "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/gambling-porn/hosts"
+
+# DoH público conhecido (bloqueado p/ não furar o filtro). Firefox usa o da Mozilla.
+DOH_HOSTS = ["mozilla.cloudflare-dns.com", "cloudflare-dns.com", "dns.google",
+             "dns.google.com", "doh.opendns.com", "dns.quad9.net", "doh.cleanbrowsing.org",
+             "dns.adguard.com", "dns.nextdns.io", "chrome.cloudflare-dns.com",
+             "use-application-dns.net"]   # use-application-dns.net = canary p/ desligar DoH no Firefox
+
+# SafeSearch via CNAME (dnsmasq). YouTube em modo moderado por padrão.
+SAFESEARCH_CNAMES = """\
+cname=www.google.com,forcesafesearch.google.com
+cname=google.com,forcesafesearch.google.com
+cname=www.bing.com,strict.bing.com
+cname=bing.com,strict.bing.com
+cname=duckduckgo.com,safe.duckduckgo.com
+cname=www.duckduckgo.com,safe.duckduckgo.com
+cname=www.youtube.com,restrictmoderate.youtube.com
+cname=m.youtube.com,restrictmoderate.youtube.com
+cname=youtube.com,restrictmoderate.youtube.com
+cname=youtubei.googleapis.com,restrictmoderate.youtube.com
+cname=youtube.googleapis.com,restrictmoderate.youtube.com
+cname=www.youtube-nocookie.com,restrictmoderate.youtube.com
+"""
+
+# Domínios padrão por categoria (editáveis depois). Curados e enxutos.
+CATEGORY_DOMAINS = {
+    "social":    ["instagram.com", "facebook.com", "tiktok.com", "snapchat.com",
+                  "x.com", "twitter.com", "reddit.com", "discord.com",
+                  "whatsapp.com", "telegram.org", "kwai.com"],
+    "games":     ["roblox.com", "epicgames.com", "store.steampowered.com",
+                  "steamcommunity.com", "ea.com", "minecraft.net",
+                  "supercell.com", "miniclip.com", "crazygames.com", "poki.com"],
+    "streaming": ["netflix.com", "primevideo.com", "disneyplus.com",
+                  "max.com", "hbomax.com", "twitch.tv", "globoplay.globo.com"],
+}
+
+# ----------------------------------------------------------------------- util
+def run(*args, **kw):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, **kw).stdout.strip()
+    except Exception:
+        return ""
+
+def log(msg):
+    try:
+        os.makedirs(LOGDIR, exist_ok=True)
+        with open(os.path.join(LOGDIR, "agent.log"), "a") as f:
+            f.write("%s %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+def today_str(now=None):
+    return (now or datetime.now()).strftime("%Y-%m-%d")
+
+# --------------------------------------------------------------- política/estado
+def load_policy(user):
+    path = os.path.join(PROFILES, user + ".json")
+    try:
+        with open(path) as f:
+            pol = json.load(f)
+    except Exception:
+        pol = {}
+    pol.setdefault("enforce", "on")
+    pol.setdefault("daily_limit_min", 0)
+    pol.setdefault("warn_before_min", [15, 5, 1])
+    pol.setdefault("grace_min", 2)
+    pol.setdefault("on_exhaust", "lock")
+    pol.setdefault("schedule", {})
+    pol.setdefault("bonus", {"date": "", "minutes": 0})
+    pol.setdefault("pause_until", 0)
+    return pol
+
+def save_policy(user, pol):
+    path = os.path.join(PROFILES, user + ".json")
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(pol, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+
+def state_path(user, now=None):
+    d = os.path.join(LIB, user, "state")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "usage-%s.json" % today_str(now))
+
+def load_state(user, now=None):
+    try:
+        with open(state_path(user, now)) as f:
+            st = json.load(f)
+    except Exception:
+        st = {}
+    st.setdefault("active_sec", 0)
+    st.setdefault("last_tick", 0)
+    st.setdefault("warned", [])
+    st.setdefault("manual_lock", False)
+    st.setdefault("block_notified", False)
+    return st
+
+def save_state(user, st, now=None):
+    p = state_path(user, now)
+    tmp = p + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, p)
+
+def child_users():
+    return sorted(os.path.basename(p)[:-5]
+                  for p in glob.glob(os.path.join(PROFILES, "*.json")))
+
+# --------------------------------------------------------------- sessões/loginctl
+def uid_of(user):
+    out = run("id", "-u", user)
+    return out if out.isdigit() else ""
+
+def graphical_sessions(user):
+    """sessões gráficas (com seat) do usuário -> [{id,active,idle}]"""
+    try:
+        sess = json.loads(run("loginctl", "list-sessions", "-o", "json"))
+    except Exception:
+        sess = []
+    res = []
+    for s in sess:
+        if s.get("user") != user or not s.get("seat"):
+            continue
+        sid = str(s.get("session"))
+        active = run("loginctl", "show-session", sid, "-p", "Active", "--value") == "yes"
+        idle   = run("loginctl", "show-session", sid, "-p", "IdleHint", "--value") == "yes"
+        res.append({"id": sid, "active": active, "idle": idle})
+    return res
+
+def primary_session(sessions):
+    for s in sessions:
+        if s["active"] and not s["idle"]:
+            return s
+    for s in sessions:
+        if s["active"]:
+            return s
+    return sessions[0] if sessions else None
+
+def _as_user(user):
+    """prefixo p/ rodar comando na sessão gráfica do usuário (bus/dbus)"""
+    uid = uid_of(user)
+    if not uid:
+        return None, []
+    return uid, ["sudo", "-u", user, "env",
+                 "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%s/bus" % uid,
+                 "XDG_RUNTIME_DIR=/run/user/%s" % uid]
+
+def notify(user, title, body, urgency="normal"):
+    uid, pre = _as_user(user)
+    if not uid:
+        return
+    run(*(pre + ["notify-send", "-a", "childguard", "-u", urgency, title, body]))
+
+# ---- bloqueio real ----------------------------------------------------------
+# Duas camadas: (1) trava a tela de verdade via GNOME ScreenSaver.Lock;
+# (2) bloqueia a CONTA (usermod -L) p/ a senha dele não desbloquear nada.
+def screen_lock(user):
+    uid, pre = _as_user(user)
+    if uid:
+        run(*(pre + ["gdbus", "call", "--session", "--dest", "org.gnome.ScreenSaver",
+                     "--object-path", "/org/gnome/ScreenSaver",
+                     "--method", "org.gnome.ScreenSaver.Lock"]))
+    for s in graphical_sessions(user):
+        run("loginctl", "lock-session", s["id"])
+
+def screen_unlock(user):
+    for s in graphical_sessions(user):
+        run("loginctl", "unlock-session", s["id"])
+
+def account_locked(user):
+    parts = run("passwd", "-S", user).split()
+    return len(parts) > 1 and parts[1] == "L"
+
+def account_lock(user):
+    if not account_locked(user):
+        run("usermod", "-L", user); log("account lock %s" % user)
+
+def account_unlock(user):
+    if account_locked(user):
+        run("usermod", "-U", user); log("account unlock %s" % user)
+
+# --------------------------------------------------------------- horário/janela
+def parse_hhmm(s):
+    h, m = s.split(":"); return int(h) * 60 + int(m)
+
+def schedule_eval(pol, now):
+    """-> (in_window: bool, minutes_to_end: int|None, window_str: str)"""
+    day = DAYS[now.weekday()]
+    wins = pol.get("schedule", {}).get(day, [])
+    cur = now.hour * 60 + now.minute
+    for w in wins:
+        try:
+            a, b = w.split("-"); a = parse_hhmm(a); b = parse_hhmm(b)
+        except Exception:
+            continue
+        if a <= cur < b:
+            return True, b - cur, w
+    return False, None, ",".join(wins) if wins else "-"
+
+def bonus_today(pol, now):
+    b = pol.get("bonus", {})
+    return int(b.get("minutes", 0)) if b.get("date") == today_str(now) else 0
+
+def compute(user, pol, st, sessions, now):
+    """Deriva números de uso/limite/janela. Retorna dict."""
+    limit_min = int(pol.get("daily_limit_min", 0)) + bonus_today(pol, now)
+    used_min  = st["active_sec"] // 60
+    in_win, mins_end, win_str = schedule_eval(pol, now)
+    over_budget = limit_min > 0 and used_min >= limit_min
+    rem_budget = (limit_min - used_min) if limit_min > 0 else None
+    rem = mins_end
+    if rem_budget is not None:
+        rem = rem_budget if rem is None else min(rem, rem_budget)
+    paused = float(pol.get("pause_until", 0)) > now.timestamp()
+    return {
+        "limit_min": limit_min, "used_min": used_min,
+        "in_window": in_win, "mins_to_end": mins_end, "window_str": win_str,
+        "over_budget": over_budget, "remaining_min": rem,
+        "paused": paused,
+    }
+
+# --------------------------------------------------------------------- comandos
+def do_tick():
+    now = datetime.now()
+    for user in child_users():
+        try:
+            tick_user(user, now)
+        except Exception as e:
+            log("tick erro user=%s: %r" % (user, e))
+    try:
+        reconcile_dns()
+    except Exception as e:
+        log("reconcile_dns erro: %r" % e)
+    try:
+        reconcile_nft()
+    except Exception as e:
+        log("reconcile_nft erro: %r" % e)
+    try:
+        maybe_refresh_blocklist()
+    except Exception as e:
+        log("refresh_blocklist erro: %r" % e)
+
+def tick_user(user, now):
+    pol = load_policy(user)
+    st  = load_state(user, now)
+    sessions = graphical_sessions(user)
+    prim = primary_session(sessions)
+    using = bool(prim and prim["active"] and not prim["idle"])
+
+    try:
+        collect_user(user, now, using)
+    except Exception as e:
+        log("collect erro user=%s: %r" % (user, e))
+
+    c = compute(user, pol, st, sessions, now)
+    enforce = pol.get("enforce", "on")          # on | observe | off
+    paused  = c["paused"]
+
+    # --- contabilização de tempo ativo ---
+    if using and not paused:
+        gap = now.timestamp() - st["last_tick"] if st["last_tick"] else 60
+        st["active_sec"] += int(max(0, min(gap, MAX_TICK_GAP)))
+    st["last_tick"] = now.timestamp()
+    # recomputa com uso atualizado
+    c = compute(user, pol, st, sessions, now)
+
+    manual     = st["manual_lock"]
+    auto_block = (enforce == "on" and not paused and (c["over_budget"] or not c["in_window"]))
+    should_block = manual or auto_block
+
+    # --- avisos (só com sessão, ainda permitido, enforce on) ---
+    if sessions and enforce == "on" and not paused and not should_block:
+        rem = c["remaining_min"]
+        if rem is not None:
+            for thr in sorted(pol.get("warn_before_min", []), reverse=True):
+                if rem <= thr and thr not in st["warned"]:
+                    motivo = ("tempo de tela" if c["remaining_min"] is not None
+                              and c["remaining_min"] == (c["limit_min"] - c["used_min"])
+                              else "horário")
+                    notify(user, "childguard",
+                           "Faltam ~%d min (%s). Salve seu trabalho." % (thr, motivo),
+                           "normal" if thr > 4 else "critical")
+                    st["warned"].append(thr)
+
+    # --- ação: bloquear ou liberar (reconciliação a cada tick) ---
+    if should_block:
+        if not st["block_notified"]:
+            reason = ("limite diário de %d min atingido" % c["limit_min"] if c["over_budget"]
+                      else ("bloqueio manual pelos pais" if manual else "fora do horário permitido"))
+            notify(user, "childguard — acesso bloqueado",
+                   "Motivo: %s. Peça liberação aos seus pais." % reason, "critical")
+            st["block_notified"] = True; st["warned"] = []
+            log("block user=%s motivo=%s used=%d/%s win=%s"
+                % (user, reason, c["used_min"], c["limit_min"] or "∞", c["window_str"]))
+        account_lock(user)
+        if sessions:
+            screen_lock(user)
+    else:
+        st["block_notified"] = False
+        account_unlock(user)        # self-heal: nunca deixa a conta presa fora de bloqueio
+
+    save_state(user, st, now)
+
+def emit(k, v): print("%s=%s" % (k, v))
+
+def do_usage(user):
+    now = datetime.now()
+    pol = load_policy(user)
+    st  = load_state(user, now)
+    sessions = graphical_sessions(user)
+    c = compute(user, pol, st, sessions, now)
+    locked = "yes" if account_locked(user) else "no"
+    emit("locked", locked)
+    emit("used_min_today", c["used_min"])
+    emit("limit_min", c["limit_min"] if c["limit_min"] > 0 else "∞")
+    emit("remaining_min", c["remaining_min"] if c["remaining_min"] is not None else "∞")
+    emit("window_now", "permitido" if c["in_window"] else "bloqueado")
+    emit("window_end", "fim em %dmin" % c["mins_to_end"] if c["mins_to_end"] else "-")
+    emit("enforce", pol.get("enforce", "on"))
+    emit("paused", "yes" if c["paused"] else "no")
+    emit("manual_lock", "yes" if st["manual_lock"] else "no")
+    emit("bonus_min", bonus_today(pol, now))
+
+def do_lock(user):
+    st = load_state(user)
+    st["manual_lock"] = True; st["block_notified"] = True; save_state(user, st)
+    notify(user, "childguard — bloqueado pelos pais",
+           "A tela foi bloqueada. Peça liberação aos seus pais.", "critical")
+    account_lock(user); screen_lock(user)
+    log("manual lock user=%s" % user); print("ok")
+
+def do_unlock(user):
+    st = load_state(user)
+    st["manual_lock"] = False; st["block_notified"] = False; st["warned"] = []; save_state(user, st)
+    account_unlock(user); screen_unlock(user)
+    log("manual unlock user=%s" % user); print("ok")
+
+def need_root():
+    if os.geteuid() != 0:
+        sys.exit("essa operação precisa de root")
+
+def require_user(args):
+    if not args:
+        sys.exit("uso: childguard-agent <cmd> <user>")
+    return args[0]
+
+# ---- mutações de política (via sudo NOPASSWD) ----
+def do_limit(user, args):
+    pol = load_policy(user)
+    if not args:
+        v = pol.get("daily_limit_min", 0)
+        print("limite diário: %s" % ("%d min" % v if v else "sem limite (0)"))
+        return
+    need_root(); pol["daily_limit_min"] = max(0, int(args[0]))
+    save_policy(user, pol); print("ok")
+
+def do_enforce(user, args):
+    if not args:
+        print("enforce: %s" % load_policy(user).get("enforce", "on")); return
+    need_root(); v = args[0]
+    if v not in ("on", "observe", "off"):
+        sys.exit("enforce: on | observe | off")
+    pol = load_policy(user); pol["enforce"] = v; save_policy(user, pol); print("ok")
+
+def do_bonus(user, args):
+    need_root()
+    if not args: sys.exit("uso: bonus <user> <minutos>")
+    mins = int(args[0]); now = datetime.now(); pol = load_policy(user)
+    b = pol.get("bonus", {})
+    if b.get("date") == today_str(now):
+        b["minutes"] = int(b.get("minutes", 0)) + mins
+    else:
+        b = {"date": today_str(now), "minutes": mins}
+    pol["bonus"] = b; save_policy(user, pol)
+    print("bonus hoje: %d min" % b["minutes"])
+
+def do_pause(user, args):
+    need_root()
+    mins = int(args[0]) if args else 30
+    pol = load_policy(user)
+    pol["pause_until"] = datetime.now().timestamp() + mins * 60
+    save_policy(user, pol)
+    st = load_state(user)
+    st["manual_lock"] = False; st["block_notified"] = False; st["warned"] = []
+    save_state(user, st)
+    account_unlock(user); screen_unlock(user)
+    print("enforcement pausado por %d min" % mins)
+
+def do_resume(user, args):
+    need_root(); pol = load_policy(user); pol["pause_until"] = 0
+    save_policy(user, pol); print("ok")
+
+def do_hours(user, args):
+    pol = load_policy(user); sched = pol.setdefault("schedule", {})
+    if not args:                                   # mostrar
+        for d in DAYS:
+            wins = sched.get(d, [])
+            print("%s: %s" % (d, " ".join(wins) if wins else "—"))
+        return
+    need_root()
+    day = args[0]; specs = args[1:]
+    if day != "all" and day not in DAYS:
+        sys.exit("dia: mon|tue|wed|thu|fri|sat|sun|all")
+    if len(specs) == 1 and specs[0] in ("off", "none", "-", "nenhum"):
+        val = []
+    elif len(specs) == 1 and specs[0] in ("all", "24h", "sempre"):
+        val = ["00:00-23:59"]
+    elif specs:
+        for s in specs:                            # valida HH:MM-HH:MM
+            a, b = s.split("-"); parse_hhmm(a); parse_hhmm(b)
+        val = list(specs)
+    else:
+        sys.exit("uso: hours <user> <dia> <HH:MM-HH:MM ...|off|all>")
+    for d in (DAYS if day == "all" else [day]):
+        sched[d] = val
+    save_policy(user, pol); print("ok")
+
+def do_policy(user, args):
+    print(json.dumps(load_policy(user), ensure_ascii=False, indent=2))
+
+# ============================ FILTRO WEB (Marco 3) ===========================
+def write_file(path, content, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(content)
+    os.chmod(tmp, mode); os.replace(tmp, path)
+
+def run_rc(*args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True).returncode
+    except Exception:
+        return 1
+
+def service_active(s):
+    return run("systemctl", "is-active", s) == "active"
+
+def dns_disabled():
+    return os.path.exists(DNS_DISABLED)
+
+def dnsmasq_restart():
+    run("systemctl", "restart", DNSMASQ_SVC)
+
+DNSMASQ_BASE_TMPL = """\
+# childguard base — NÃO editar (gerado)
+user=dnsmasq
+listen-address=127.0.0.1
+bind-interfaces
+no-resolv
+no-hosts
+server=%s
+server=%s
+cache-size=1500
+log-queries=extra
+log-facility=%s
+log-async=20
+conf-file=%s
+""" % (UPSTREAM_DNS[0], UPSTREAM_DNS[1], DNS_LOG, DNS_DYN)
+
+DNSMASQ_UNIT_TMPL = """\
+[Unit]
+Description=childguard DNS (dnsmasq) — filtro web
+After=network-online.target
+Wants=network-online.target
+Conflicts=dnsmasq.service
+[Service]
+ExecStart=%s -k --conf-file=%s
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+""" % (DNSMASQ_BIN, DNS_BASE)
+
+RESOLVED_TMPL = """\
+# childguard — encaminha todo DNS ao dnsmasq local
+[Resolve]
+DNS=127.0.0.1
+Domains=~.
+DNSSEC=no
+DNSOverTLS=no
+FallbackDNS=
+"""
+
+NFT_TMPL = """\
+table inet childguard {
+    chain output_dns {
+        type nat hook output priority -100; policy accept;
+        ip daddr 127.0.0.0/8 return
+        ip6 daddr ::1 return
+        meta skuid %s return
+        udp dport 53 redirect to :53
+        tcp dport 53 redirect to :53
+    }
+    chain output_dot {
+        type filter hook output priority 0; policy accept;
+        meta skuid %s return
+        tcp dport 853 reject with tcp reset
+        udp dport 853 drop
+    }
+}
+"""
+
+NFT_UNIT_TMPL = """\
+[Unit]
+Description=childguard nft anti-bypass de DNS
+After=nftables.service network-pre.target
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nft -f %s
+ExecStop=/usr/sbin/nft delete table inet childguard
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+""" % NFT_FILE
+
+FF_POLICY_JSON = json.dumps({"policies": {
+    "DNSOverHTTPS": {"Enabled": False, "Locked": True},
+    "Preferences": {"network.trr.mode": {"Value": 5, "Status": "locked"}},
+}}, indent=2)
+
+CHROME_POLICY_JSON = json.dumps({
+    "DnsOverHttpsMode": "off",
+    "BuiltInDnsClientEnabled": False,
+    "ForceGoogleSafeSearch": True,
+    "ForceYouTubeRestrict": 1,
+}, indent=2)
+
+def _in_windows(windows, now):
+    wins = windows.get(DAYS[now.weekday()], windows.get("_", []))
+    cur = now.hour * 60 + now.minute
+    for w in wins:
+        try:
+            a, b = w.split("-")
+            if parse_hhmm(a) <= cur < parse_hhmm(b):
+                return True
+        except Exception:
+            continue
+    return False
+
+def web_effective():
+    """funde as políticas web de todas as crianças (DNS é da máquina toda)."""
+    now = datetime.now()
+    eff = {"adult": False, "safe": False, "blocks": set(), "allows": set(),
+           "cats": {c: set() for c in CATEGORY_DOMAINS}}
+    for user in child_users():
+        web = load_policy(user).get("web", {})
+        if web.get("adult_block", True): eff["adult"] = True
+        if web.get("safesearch", True): eff["safe"] = True
+        eff["blocks"] |= set(d.lower() for d in web.get("block", []))
+        eff["allows"] |= set(d.lower() for d in web.get("allow", []))
+        for cat, conf in load_policy(user).get("categories", {}).items():
+            if cat not in CATEGORY_DOMAINS:
+                continue
+            mode = conf.get("mode", "allow")
+            blocked = (mode == "block") or (
+                mode == "scheduled" and not _in_windows(conf.get("windows", {}), now))
+            if blocked:
+                eff["cats"][cat] |= set(CATEGORY_DOMAINS[cat])
+    return eff
+
+def rebuild_adult_effective(allows):
+    if not os.path.exists(ADULT_RAW):
+        return
+    allowset = set(allows)
+    out = []
+    with open(ADULT_RAW, errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s[0] == "#":
+                continue
+            parts = s.split()
+            if len(parts) >= 2 and parts[1] not in allowset:
+                out.append("0.0.0.0 " + parts[1])
+    write_file(ADULT_EFF, "\n".join(out) + "\n")
+
+def write_dynamic_from(eff):
+    L = ["# gerado por childguard — NÃO editar", ""]
+    if eff["adult"] and os.path.exists(ADULT_EFF):
+        L.append("addn-hosts=" + ADULT_EFF)
+    if eff["safe"]:
+        L.append(SAFESEARCH_CNAMES.strip())
+    def block(d):                           # bloqueia IPv4 E IPv6 (senão AAAA vaza)
+        L.append("address=/%s/0.0.0.0" % d)
+        L.append("address=/%s/::" % d)
+    for d in DOH_HOSTS:                     # DoH público sempre bloqueado
+        block(d)
+    custom = set(eff["blocks"])
+    for doms in eff["cats"].values():
+        custom |= doms
+    custom -= set(eff["allows"])
+    for d in sorted(custom):
+        block(d)
+    for d in sorted(eff["allows"]):         # garante resolução normal
+        L.append("server=/%s/%s" % (d, UPSTREAM_DNS[0]))
+    write_file(DNS_DYN, "\n".join(L) + "\n")
+
+def cat_signature(eff):
+    p = ["a=%d" % eff["adult"], "s=%d" % eff["safe"],
+         "b=" + ",".join(sorted(eff["blocks"])), "w=" + ",".join(sorted(eff["allows"]))]
+    for c in sorted(eff["cats"]):
+        p.append("%s=%s" % (c, ",".join(sorted(eff["cats"][c]))))
+    return "|".join(p)
+
+def save_cat_state(eff):
+    write_file(CAT_STATE, cat_signature(eff) + "\n")
+
+def _apply_now():
+    if not os.path.exists(DNS_BASE):
+        return
+    eff = web_effective()
+    if eff["adult"]:
+        rebuild_adult_effective(eff["allows"])
+    write_dynamic_from(eff); save_cat_state(eff); dnsmasq_restart()
+
+def reconcile_dns():
+    """chamado pelo tick: reaplica só se o conjunto efetivo mudou (categorias por horário)."""
+    if not os.path.exists(DNS_BASE) or dns_disabled():
+        return
+    eff = web_effective()
+    sig = cat_signature(eff)
+    old = ""
+    try:
+        old = open(CAT_STATE).read().strip()
+    except Exception:
+        pass
+    if sig != old:
+        if eff["adult"]:
+            rebuild_adult_effective(eff["allows"])
+        write_dynamic_from(eff); save_cat_state(eff); dnsmasq_restart()
+        log("dns reaplicado (mudança de categoria/política)")
+
+def _download_blocklist():
+    rc = run_rc("curl", "-fsSL", "--connect-timeout", "20", "-o", ADULT_RAW + ".tmp", BLOCKLIST_URL)
+    if rc != 0:
+        rc = run_rc("wget", "-qO", ADULT_RAW + ".tmp", BLOCKLIST_URL)
+    if rc == 0 and os.path.exists(ADULT_RAW + ".tmp") and os.path.getsize(ADULT_RAW + ".tmp") > 1000:
+        os.replace(ADULT_RAW + ".tmp", ADULT_RAW)
+        return True
+    log("download blocklist falhou rc=%s" % rc)
+    return False
+
+def write_browser_policies():
+    write_file(FF_POLICY, FF_POLICY_JSON)
+    write_file(CHROME_POLICY, CHROME_POLICY_JSON)
+    write_file(CHROMIUM_POLICY, CHROME_POLICY_JSON)
+
+def _dns_validate():
+    ok = 0
+    for d in ("example.com", "wikipedia.org", "github.com"):
+        if run("getent", "hosts", d):
+            ok += 1
+    return ok >= 1
+
+def _dns_rollback(reason):
+    log("DNS rollback: " + reason)
+    try:
+        if os.path.exists(RESOLVED_DROPIN):
+            os.remove(RESOLVED_DROPIN)
+        run("systemctl", "restart", "systemd-resolved")
+        run("systemctl", "stop", DNSMASQ_SVC)
+        run("systemctl", "disable", DNSMASQ_SVC)
+        time.sleep(1)
+    finally:
+        sys.exit("ROLLBACK aplicado (%s). DNS restaurado ao padrão do sistema." % reason)
+
+def do_dns_install(args):
+    need_root()
+    os.makedirs(CG_DNSDIR, exist_ok=True)
+    os.makedirs(BLOCKLIST_DIR, exist_ok=True)
+    os.makedirs(LOGDIR, exist_ok=True)
+    try:
+        os.remove(DNS_DISABLED)
+    except OSError:
+        pass
+    print("1/7 baixando blocklist (adulto/apostas)...")
+    if not os.path.exists(ADULT_RAW):
+        _download_blocklist()
+    print("2/7 escrevendo configs do dnsmasq...")
+    write_file(DNS_BASE, DNSMASQ_BASE_TMPL)
+    eff = web_effective()
+    if eff["adult"]:
+        rebuild_adult_effective(eff["allows"])
+    write_dynamic_from(eff); save_cat_state(eff)
+    # log de consultas gravável pelo usuário dnsmasq
+    duid = int(uid_of("dnsmasq") or "999")
+    if not os.path.exists(DNS_LOG):
+        open(DNS_LOG, "a").close()
+    try: os.chown(DNS_LOG, duid, -1)
+    except Exception: pass
+    print("3/7 políticas de navegador (Firefox/Chrome: DoH off, SafeSearch)...")
+    write_browser_policies()
+    print("4/7 subindo dnsmasq (unit dedicada childguard-dnsmasq)...")
+    write_file(DNSMASQ_UNIT, DNSMASQ_UNIT_TMPL)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", DNSMASQ_SVC)
+    run("systemctl", "restart", DNSMASQ_SVC)
+    time.sleep(1.0)
+    if not service_active(DNSMASQ_SVC):
+        err = run("systemctl", "--no-pager", "-n", "5", "status", DNSMASQ_SVC)
+        log("dnsmasq falhou: " + err)
+        _dns_rollback("dnsmasq não iniciou")
+    print("5/7 trocando o resolvedor para o dnsmasq...")
+    write_file(RESOLVED_DROPIN, RESOLVED_TMPL)
+    run("systemctl", "restart", "systemd-resolved")
+    time.sleep(1.5)
+    print("6/7 validando resolução de nomes...")
+    if not _dns_validate():
+        _dns_rollback("resolução de nomes falhou após a troca")
+    print("7/7 ok. filtro web instalado e validado.")
+    do_dns_status()
+
+def do_dns_disable(args):
+    need_root()
+    write_file(DNS_DISABLED, "")
+    if os.path.exists(RESOLVED_DROPIN):
+        os.remove(RESOLVED_DROPIN)
+    run("systemctl", "restart", "systemd-resolved")
+    run("systemctl", "disable", "--now", DNSMASQ_SVC)
+    run("systemctl", "disable", "--now", "childguard-nft.service")
+    run_rc("nft", "delete", "table", "inet", "childguard")
+    time.sleep(1)
+    print("filtro web DESATIVADO (configs preservadas).")
+    print("reative com:  childguard <perfil> dns enable")
+    print("dns_ok=%s" % ("sim" if _dns_validate() else "NAO — verifique"))
+
+def do_dns_enable(args):
+    need_root()
+    if not os.path.exists(DNS_BASE):
+        sys.exit("filtro não instalado — use: dns install")
+    try:
+        os.remove(DNS_DISABLED)
+    except OSError:
+        pass
+    run("systemctl", "enable", "--now", DNSMASQ_SVC)
+    time.sleep(1)
+    if not service_active(DNSMASQ_SVC):
+        _dns_rollback("dnsmasq não iniciou ao reativar")
+    write_file(RESOLVED_DROPIN, RESOLVED_TMPL)
+    run("systemctl", "restart", "systemd-resolved")
+    time.sleep(1.5)
+    if not _dns_validate():
+        _dns_rollback("resolução falhou ao reativar")
+    if os.path.exists(NFT_UNIT):
+        run("systemctl", "enable", "--now", "childguard-nft.service")
+    print("filtro web REATIVADO.")
+    do_dns_status()
+
+def do_dns_uninstall(args):
+    need_root()
+    run("systemctl", "disable", "--now", DNSMASQ_SVC)
+    if os.path.exists(RESOLVED_DROPIN):
+        os.remove(RESOLVED_DROPIN)
+    run("systemctl", "restart", "systemd-resolved")
+    for p in (DNS_BASE, DNS_DYN, DNSMASQ_UNIT, FF_POLICY, CHROME_POLICY, CHROMIUM_POLICY):
+        try: os.remove(p)
+        except Exception: pass
+    run("systemctl", "daemon-reload")
+    do_dns_unharden([])
+    time.sleep(1)
+    print("filtro web removido. DNS restaurado.")
+    print("dns_ok=%s" % ("sim" if _dns_validate() else "NAO — verifique"))
+
+def do_dns_harden(args):
+    need_root()
+    duid = uid_of("dnsmasq") or "999"
+    write_file(NFT_FILE, NFT_TMPL % (duid, duid))
+    write_file(NFT_UNIT, NFT_UNIT_TMPL)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", "childguard-nft.service")
+    time.sleep(0.5)
+    if "childguard" not in run("nft", "list", "tables"):
+        sys.exit("nft falhou ao carregar — anti-bypass NÃO ativo")
+    if not _dns_validate():
+        run("systemctl", "disable", "--now", "childguard-nft.service")
+        run("nft", "delete", "table", "inet", "childguard")
+        sys.exit("DNS quebrou após nft; regra removida (rollback). anti-bypass NÃO ativo")
+    print("anti-bypass nft ativo (DNS preso ao dnsmasq; DoT bloqueado).")
+
+def maybe_refresh_blocklist():
+    """tick: atualiza a blocklist se tiver >7 dias (throttle de 6h entre tentativas)."""
+    if not os.path.exists(DNS_BASE) or dns_disabled():
+        return
+    try:
+        age = time.time() - os.path.getmtime(ADULT_RAW)
+    except OSError:
+        age = 1e12
+    if age < 7 * 86400:
+        return
+    stamp = os.path.join(LIB, "blocklist.attempt")
+    try:
+        if time.time() - os.path.getmtime(stamp) < 6 * 3600:
+            return
+    except OSError:
+        pass
+    write_file(stamp, "")
+    if _download_blocklist():
+        _apply_now(); log("blocklist atualizada automaticamente")
+
+def reconcile_nft():
+    """tick: recarrega a tabela nft se ela sumir (auto-heal)."""
+    if not os.path.exists(NFT_UNIT) or dns_disabled():
+        return
+    if "childguard" not in run("nft", "list", "tables"):
+        run_rc("nft", "-f", NFT_FILE)
+        log("nft recarregado (tabela estava ausente)")
+
+def do_dns_unharden(args):
+    run("systemctl", "disable", "--now", "childguard-nft.service")
+    run("nft", "delete", "table", "inet", "childguard")
+    for p in (NFT_UNIT,):
+        try: os.remove(p)
+        except Exception: pass
+    run("systemctl", "daemon-reload")
+    print("anti-bypass nft removido.")
+
+def do_dns_status():
+    installed = os.path.exists(DNS_BASE)
+    print("filtro_instalado=%s" % ("sim" if installed else "nao"))
+    if installed:
+        print("filtro_ativo=%s" % ("nao (DESATIVADO)" if dns_disabled() else "sim"))
+    print("dnsmasq=%s" % run("systemctl", "is-active", DNSMASQ_SVC))
+    print("resolvedor_dnsmasq=%s" % ("sim" if os.path.exists(RESOLVED_DROPIN) else "nao"))
+    print("anti_bypass_nft=%s" % ("sim" if "childguard" in run("nft", "list", "tables") else "nao"))
+    n = 0
+    if os.path.exists(ADULT_EFF):
+        try: n = sum(1 for _ in open(ADULT_EFF, errors="ignore"))
+        except Exception: pass
+    print("dominios_adulto_bloqueados=%d" % n)
+    eff = web_effective()
+    print("safesearch=%s" % ("sim" if eff["safe"] else "nao"))
+    print("categorias_bloqueadas_agora=%s" %
+          (",".join(c for c in sorted(eff["cats"]) if eff["cats"][c]) or "-"))
+    print("blocks_custom=%s" % (",".join(sorted(eff["blocks"])) or "-"))
+    print("allows=%s" % (",".join(sorted(eff["allows"])) or "-"))
+    for d in ("example.com", "pornhub.com", "www.google.com"):
+        ip = run("getent", "hosts", d).split()
+        print("resolve[%s]=%s" % (d, ip[0] if ip else "(sem resposta/bloqueado)"))
+
+def do_dns(args):
+    sub = args[0] if args else "status"
+    rest = args[1:]
+    if   sub == "install":               do_dns_install(rest)
+    elif sub == "apply":                 need_root(); _apply_now(); print("dns aplicado")
+    elif sub in ("update-lists", "update"):
+        need_root(); _download_blocklist(); _apply_now(); print("listas atualizadas")
+    elif sub == "harden":                do_dns_harden(rest)
+    elif sub == "unharden":              do_dns_unharden(rest)
+    elif sub == "disable":               do_dns_disable(rest)
+    elif sub == "enable":                do_dns_enable(rest)
+    elif sub == "uninstall":             do_dns_uninstall(rest)
+    elif sub == "status":                do_dns_status()
+    else: sys.exit("dns: install|status|apply|update-lists|harden|unharden|disable|enable|uninstall")
+
+def do_block(user, args):
+    need_root()
+    if not args:
+        sys.exit("uso: block <user> <dominio>")
+    d = args[0].lower().lstrip(".")
+    pol = load_policy(user); web = pol.setdefault("web", {})
+    web["block"] = sorted(set(web.get("block", [])) | {d})
+    web["allow"] = [x for x in web.get("allow", []) if x.lower() != d]
+    save_policy(user, pol); _apply_now(); print("bloqueado: " + d)
+
+def do_allow(user, args):
+    need_root()
+    if not args:
+        sys.exit("uso: allow <user> <dominio>")
+    d = args[0].lower().lstrip(".")
+    pol = load_policy(user); web = pol.setdefault("web", {})
+    web["allow"] = sorted(set(web.get("allow", [])) | {d})
+    web["block"] = [x for x in web.get("block", []) if x.lower() != d]
+    save_policy(user, pol); _apply_now(); print("liberado: " + d)
+
+def do_webreset(user, args):
+    need_root()
+    pol = load_policy(user); web = pol.setdefault("web", {})
+    web["block"] = []; web["allow"] = []
+    save_policy(user, pol); _apply_now()
+    print("regras custom de bloqueio/liberação limpas")
+
+def do_category(user, args):
+    need_root()
+    if len(args) < 2:
+        sys.exit("uso: category <user> <social|games|streaming> <allow|block|schedule [HH:MM-HH:MM ...]>")
+    cat, mode = args[0], args[1]
+    if cat not in CATEGORY_DOMAINS:
+        sys.exit("categoria: social | games | streaming")
+    pol = load_policy(user); cats = pol.setdefault("categories", {})
+    c = cats.setdefault(cat, {})
+    if mode in ("allow", "block"):
+        c["mode"] = mode
+    elif mode == "schedule":
+        wins = args[2:]
+        for w in wins:
+            a, b = w.split("-"); parse_hhmm(a); parse_hhmm(b)
+        c["mode"] = "scheduled"; c["windows"] = {"_": list(wins)}
+    else:
+        sys.exit("modo: allow | block | schedule")
+    save_policy(user, pol); _apply_now()
+    print("categoria %s -> %s" % (cat, mode))
+
+# ======================= MONITORAMENTO / RELATÓRIOS (Marco 4) ================
+def activity_path(user, dt):
+    d = os.path.join(LIB, user, "activity")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "act-%s.json" % dt.strftime("%Y-%m-%d"))
+
+# apps reconhecidos (comm do processo -> nome amigável). Edite à vontade.
+KNOWN_APPS = {
+    "firefox": "Firefox", "firefox-bin": "Firefox", "Web Content": "Firefox",
+    "chrome": "Chrome", "google-chrome": "Chrome", "chromium": "Chromium", "brave": "Brave",
+    "code": "VS Code", "codium": "VSCodium", "thonny": "Thonny", "idle3": "Python IDLE",
+    "python3": "Python", "python": "Python", "node": "Node.js", "godot": "Godot",
+    "steam": "Steam", "steamwebhelper": "Steam", "lutris": "Lutris", "heroic": "Heroic",
+    "minecraft-launcher": "Minecraft", "java": "Java/Minecraft", "roblox": "Roblox",
+    "wine": "Jogo (Wine)", "wine64-preloader": "Jogo (Wine)",
+    "discord": "Discord", "spotify": "Spotify", "telegram-desktop": "Telegram",
+    "obs": "OBS", "blender": "Blender", "gimp": "GIMP", "inkscape": "Inkscape",
+    "soffice.bin": "LibreOffice", "thunderbird": "Thunderbird", "vlc": "VLC", "mpv": "mpv",
+    "nautilus": "Arquivos", "gnome-terminal-": "Terminal", "kitty": "Terminal",
+    "alacritty": "Terminal", "evince": "Leitor PDF", "eog": "Imagens",
+}
+
+def running_apps(user):
+    apps = set()
+    for c in run("ps", "-u", user, "-o", "comm=").splitlines():
+        name = KNOWN_APPS.get(c.strip())
+        if name:
+            apps.add(name)
+    return apps
+
+def collect_user(user, now, using):
+    """1 minuto de presença por app aberto, quando em uso ativo."""
+    if not using:
+        return
+    p = activity_path(user, now)
+    try:
+        data = json.load(open(p))
+    except Exception:
+        data = {"apps": {}, "minutes": 0}
+    data["minutes"] = data.get("minutes", 0) + 1
+    for a in running_apps(user):
+        data["apps"][a] = data["apps"].get(a, 0) + 1
+    write_file(p, json.dumps(data))
+
+# infraestrutura/ads/telemetria — escondidos do "top sites" (não são sites visitados)
+SITE_NOISE = {
+    "gstatic.com", "googleapis.com", "googleadservices.com", "googlesyndication.com",
+    "googletagmanager.com", "doubleclick.net", "adtrafficquality.google",
+    "google-analytics.com", "gvt1.com", "gvt2.com", "fastly-edge.com", "fastly.net",
+    "akamai.net", "akamaiedge.net", "cloudfront.net", "ipv4only.arpa", "prf.hn",
+    "withgoogle.com", "ytimg.com", "ggpht.com", "cloudflare.com", "fbcdn.net",
+    "licdn.com", "gandi.net", "root-servers.net", "in-addr.arpa", "arpa",
+}
+_MULTI_TLD = {"com", "co", "net", "org", "gov", "edu", "ac"}
+def registrable(d):
+    d = d.rstrip(".").lower()
+    p = d.split(".")
+    if len(p) <= 2:
+        return d
+    if p[-2] in _MULTI_TLD and len(p[-1]) == 2:
+        return ".".join(p[-3:])
+    return ".".join(p[-2:])
+
+def parse_dns_log(date_set):
+    queries, blocked = {}, {}
+    try:
+        f = open(DNS_LOG, errors="ignore")
+    except Exception:
+        return queries, blocked
+    with f:
+        for line in f:
+            t = line.split()
+            if len(t) < 5 or (t[0], t[1]) not in date_set:
+                continue
+            for k, tok in enumerate(t):
+                if tok.startswith("query[") and k + 1 < len(t):
+                    d = registrable(t[k + 1])
+                    queries[d] = queries.get(d, 0) + 1
+                    break
+            if "is" in t:
+                j = t.index("is")
+                if j + 1 < len(t) and t[j + 1] in ("0.0.0.0", "::") and j > 0:
+                    d = registrable(t[j - 1])
+                    blocked[d] = blocked.get(d, 0) + 1
+    return queries, blocked
+
+def _fmt_min(m):
+    return "%dh%02d" % (m // 60, m % 60) if m >= 60 else "%dmin" % m
+
+def do_report(user, args):
+    rng = (args[0] if args else "today").lower()
+    now = datetime.now()
+    dates = [now - timedelta(days=i) for i in range(7)] if rng == "week" else [now]
+    pol = load_policy(user)
+    limit = int(pol.get("daily_limit_min", 0))
+
+    print("══ Relatório de %s — %s ══" % (user, "últimos 7 dias" if rng == "week" else "hoje"))
+    # tempo
+    total = 0
+    print("\nTempo de uso ativo:")
+    for dt in sorted(dates):
+        st = load_state(user, dt)
+        m = st.get("active_sec", 0) // 60
+        total += m
+        if rng == "week":
+            print("  %s  %s" % (dt.strftime("%a %d/%m"), _fmt_min(m)))
+    lim = "  (limite %d min/dia)" % limit if limit else ""
+    if rng == "week":
+        print("  TOTAL: %s%s" % (_fmt_min(total), lim))
+    else:
+        print("  hoje: %s%s" % (_fmt_min(total), lim))
+
+    # apps
+    apps = {}
+    for dt in dates:
+        try:
+            data = json.load(open(activity_path(user, dt)))
+            for a, m in data.get("apps", {}).items():
+                apps[a] = apps.get(a, 0) + m
+        except Exception:
+            pass
+    valid = set(KNOWN_APPS.values())
+    apps = {a: m for a, m in apps.items() if a in valid}
+    if apps:
+        print("\nApps (tempo aberto):")
+        for a, m in sorted(apps.items(), key=lambda x: -x[1])[:10]:
+            print("  %-22s %s" % (a, _fmt_min(m)))
+
+    # sites + bloqueios (log do dnsmasq)
+    date_set = set((dt.strftime("%b"), str(dt.day)) for dt in dates)
+    q, b = parse_dns_log(date_set)
+    q = {d: n for d, n in q.items() if d not in SITE_NOISE and d not in b}
+    if q:
+        print("\nTop sites (acessados):")
+        for d, n in sorted(q.items(), key=lambda x: -x[1])[:15]:
+            print("  %-30s %d" % (d, n))
+    if b:
+        print("\nTentativas bloqueadas:")
+        for d, n in sorted(b.items(), key=lambda x: -x[1])[:15]:
+            print("  %-30s %d" % (d, n))
+
+    # logins
+    since = (now - timedelta(days=7)).strftime("%Y-%m-%d") if rng == "week" else now.strftime("%Y-%m-%d")
+    last = run("last", "-s", since, "-F", user)
+    if last:
+        print("\nLogins:")
+        for ln in last.splitlines()[:8]:
+            if ln.strip() and not ln.startswith("wtmp"):
+                print("  " + ln)
+
+def do_logs(args):
+    n = int(args[0]) if args and args[0].isdigit() else 30
+    try:
+        print("\n".join(open(os.path.join(LOGDIR, "agent.log")).read().splitlines()[-n:]))
+    except Exception:
+        print("(sem log ainda)")
+
+def do_selfupdate(args):
+    """copia um novo binário staged sobre si mesmo (root via sudo -n)."""
+    need_root()
+    if not args:
+        sys.exit("uso: selfupdate <arquivo>")
+    src = args[0]
+    try:
+        data = open(src).read()
+    except Exception as e:
+        sys.exit("selfupdate: não consegui ler %s: %r" % (src, e))
+    if len(data) < 2000 or not data.startswith("#!"):
+        sys.exit("selfupdate: arquivo inválido (vazio/sem shebang) — abortado, agente preservado")
+    import py_compile
+    try:
+        py_compile.compile(src, doraise=True)
+    except Exception as e:
+        sys.exit("selfupdate: novo binário não compila: %r" % e)
+    run("install", "-o", "root", "-g", "root", "-m", "0755", src,
+        "/usr/local/sbin/childguard-agent")
+    try: os.remove(src)
+    except Exception: pass
+    print("ok")
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit("uso: childguard-agent tick|usage|lock|unlock|limit|hours|"
+                 "bonus|pause|resume|enforce|policy [user] [args]")
+    cmd, rest = sys.argv[1], sys.argv[2:]
+    if cmd == "tick":
+        need_root(); do_tick(); return
+    if cmd == "dns":
+        do_dns(rest); return
+    if cmd == "selfupdate":
+        do_selfupdate(rest); return
+    if cmd == "version":
+        print("childguard-agent 0.4.0"); return
+    user = require_user(rest); extra = rest[1:]
+    if   cmd in ("usage", "status"): do_usage(user)
+    elif cmd == "lock":    need_root(); do_lock(user)
+    elif cmd == "unlock":  need_root(); do_unlock(user)
+    elif cmd == "limit":   do_limit(user, extra)
+    elif cmd == "hours":   do_hours(user, extra)
+    elif cmd == "bonus":   do_bonus(user, extra)
+    elif cmd == "pause":   do_pause(user, extra)
+    elif cmd == "resume":  do_resume(user, extra)
+    elif cmd == "enforce": do_enforce(user, extra)
+    elif cmd == "policy":  do_policy(user, extra)
+    elif cmd == "block":   do_block(user, extra)
+    elif cmd == "allow":   do_allow(user, extra)
+    elif cmd == "webreset": do_webreset(user, extra)
+    elif cmd == "category": do_category(user, extra)
+    elif cmd == "report":  do_report(user, extra)
+    elif cmd == "logs":    do_logs(extra)
+    else: sys.exit("comando desconhecido: %s" % cmd)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,8 @@
+[Unit]
+Description=childguard — tick de enforcement (tempo/horário)
+After=multi-user.target systemd-logind.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/childguard-agent tick
+Nice=10

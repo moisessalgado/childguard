@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "_comment": "Política por criança. Instalada em /etc/childguard/profiles/<usuario>.json. Edite pelo CLI (childguard <perfil> hours/limit/...) ou à mão. Horários no fuso do host.",
+
+  "enforce": "observe",
+  "_enforce": "on = avisa e trava | observe = só registra, não trava | off = desligado. Começa em 'observe' p/ calibrar; ligue com: childguard <perfil> enforce on",
+
+  "daily_limit_min": 120,
+  "_daily_limit_min": "minutos de uso ATIVO por dia (0 = sem limite de tempo, só horário)",
+
+  "warn_before_min": [15, 5, 1],
+  "_warn_before_min": "avisos na tela faltando N min (de tempo OU de janela)",
+
+  "grace_min": 2,
+  "_grace_min": "tolerância após o aviso final antes de travar",
+
+  "on_exhaust": "lock",
+  "_on_exhaust": "lock = travar tela | hibernate = hibernar",
+
+  "schedule": {
+    "_comment": "janelas permitidas por dia da semana; fora delas a tela trava",
+    "mon": ["15:00-20:00"],
+    "tue": ["15:00-20:00"],
+    "wed": ["15:00-20:00"],
+    "thu": ["15:00-20:00"],
+    "fri": ["15:00-21:30"],
+    "sat": ["09:00-21:30"],
+    "sun": ["09:00-20:00"]
+  },
+
+  "bonus": { "date": "", "minutes": 0,
+    "_comment": "tempo extra só para a data indicada (AAAA-MM-DD); setado por 'childguard <perfil> bonus N'" },
+
+  "pause_until": 0,
+  "_pause_until": "epoch até quando o enforcement fica suspenso (childguard <perfil> pause)",
+
+  "web": {
+    "_comment": "Marco 3",
+    "adult_block": true,
+    "safesearch": true,
+    "block": [],
+    "allow": []
+  },
+
+  "categories": {
+    "_comment": "Marco 3 — mode: allow | block | scheduled (usa windows por dia, ou '_' p/ todos)",
+    "social":    { "mode": "scheduled", "windows": { "_": ["18:00-20:00"] } },
+    "games":     { "mode": "allow",     "windows": {} },
+    "streaming": { "mode": "allow",     "windows": {} }
+  }
+}

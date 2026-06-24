@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+
+# temporários
+*.tmp
+*.swp
+*~
+.DS_Store
+
+# config local com perfis (fica em ~/.config/childguard, nunca no repo)
+children.conf
+!examples/children.conf

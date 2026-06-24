@@ -1,0 +1,11 @@
+[Unit]
+Description=childguard — roda o tick a cada minuto
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=10s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
