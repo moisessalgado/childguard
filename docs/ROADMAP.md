@@ -88,7 +88,7 @@ Antes de atualizar, libere o perfil; se já atualizou, use conscientemente
 
 ### Fase 2 — operação e UX
 
-- [ ] Adicionar `init`, `doctor` e `install --check`.
+- [ ] Adicionar `init` e `install --check` (`doctor` e bootstrap do controlador concluídos).
 - [x] Adicionar `policy validate`.
 - [ ] Mostrar saúde e compatibilidade de versões em `status`.
 - [x] Mostrar motivo do lock, tolerância, pausa e bônus em `status`.

@@ -10,7 +10,7 @@
 #
 set -euo pipefail
 
-CG_VERSION="0.6.0"
+CG_VERSION="0.7.0"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/childguard"
 CONFIG_FILE="$CONFIG_DIR/children.conf"
 
@@ -215,6 +215,35 @@ cmd_off(){   # hibernar (equivale ao satoff)
 }
 cmd_ssh(){   cg_ssh_tty "$P_HOST" "${@:-}"; }
 
+doctor_check(){
+  local label="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    printf '  %sok%s    %s\n' "$C_GREEN" "$C_RESET" "$label"
+  else
+    printf '  %sfalha%s %s\n' "$C_RED" "$C_RESET" "$label"
+    return 1
+  fi
+}
+
+cmd_doctor(){
+  local failures=0
+  info "Diagnóstico do controlador → host=${P_HOST}, perfil=${CURRENT_PROFILE}, criança=${P_USER}"
+  doctor_check "configuração SSH resolvida" ssh -G "$P_HOST" || failures=$((failures + 1))
+  if ! doctor_check "conexão SSH por chave" cg_ssh "$P_HOST" true; then
+    die "SSH indisponível; confirme que o satélite está ligado, na mesma rede e que a chave foi autorizada"
+  fi
+  doctor_check "Python 3 no satélite" cg_ssh "$P_HOST" "command -v python3" || failures=$((failures + 1))
+  doctor_check "agente Childguard instalado" cg_ssh "$P_HOST" "test -x $AGENT_BIN_REMOTE" \
+    || failures=$((failures + 1))
+  doctor_check "permissão sudo do controlador" agent_call version || failures=$((failures + 1))
+  doctor_check "política de $P_USER válida" agent_call policy "$P_USER" validate \
+    || failures=$((failures + 1))
+  doctor_check "timer de enforcement ativo" cg_ssh "$P_HOST" "systemctl is-active --quiet childguard.timer" \
+    || failures=$((failures + 1))
+  [ "$failures" -eq 0 ] || die "$failures verificação(ões) falharam"
+  info "Tudo pronto: este computador pode controlar e monitorar o perfil $CURRENT_PROFILE."
+}
+
 # ---- comandos de política (via agente) ----------------------------------
 cmd_hours(){
   need_agent
@@ -292,6 +321,7 @@ ${C_B}comandos por perfil:${C_RESET}
   uninstall              remove o agente do host
   off                    hibernar o host
   ssh [cmd]              shell/cmd no host
+  doctor                 valida acesso, agente, política e timer (somente leitura)
 
   ${C_B}tempo & horário:${C_RESET}
   hours [show|set <dia> <HH:MM-HH:MM ...|off|all>]   janelas (aceita 23:00-01:00)
@@ -330,6 +360,7 @@ run_for_profile(){
     status)            cmd_status "$profile" ;;
     off)               cmd_off ;;
     ssh)               cmd_ssh "$@" ;;
+    doctor)            cmd_doctor ;;
     install)           cmd_install "$profile" install ;;
     update)            cmd_update "$profile" ;;
     uninstall)         cmd_uninstall "$profile" ;;

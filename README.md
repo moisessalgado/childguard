@@ -72,6 +72,18 @@ ln -s "$PWD/cli/childguard" ~/.local/bin/childguard   # ou rode pelo caminho dir
 cp examples/children.conf ~/.config/childguard/children.conf   # e edite
 ```
 
+Para adicionar um segundo controlador (por exemplo, um desktop novo), use o
+bootstrap que cria uma chave SSH exclusiva e a configuração local:
+
+```bash
+./scripts/setup-controller.sh --profile matias --host satelite \
+  --hostname 192.168.0.39 --ssh-user moises --child-user matias
+```
+
+O procedimento completo, incluindo como autorizar a chave usando o laptop que
+já possui acesso, está em [docs/NOVO_CONTROLADOR.md](docs/NOVO_CONTROLADOR.md).
+Não copie nem versione a chave SSH privada do laptop.
+
 ## Estado atual
 
 - [x] **Marco 1** — CLI, perfis, `status` (sessão ativa/ociosa, uso/limites), `off`, `ssh`.
