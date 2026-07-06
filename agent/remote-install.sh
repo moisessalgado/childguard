@@ -20,6 +20,14 @@ say(){ printf '  • %s\n' "$*"; }
 uninstall(){
   echo "childguard: removendo..."
   systemctl disable --now childguard.timer 2>/dev/null || true
+  if [ -x "$SBIN" ]; then
+    echo "  • liberando locks e restaurando filtro..."
+    env -u SUDO_USER "$SBIN" prepare-uninstall || {
+      echo "ERRO: não foi possível preparar o host; agente e sudoers foram preservados."
+      echo "Atualize o agente e tente novamente, ou faça a recuperação manual."
+      exit 1
+    }
+  fi
   rm -f "$UNITDIR/childguard.timer" "$UNITDIR/childguard.service"
   systemctl daemon-reload || true
   rm -f "$SBIN" "$SUDOERS"
@@ -33,11 +41,16 @@ uninstall(){
 CHILD="${1:?uso: remote-install.sh <child_user> [admin_user]}"
 ADMIN="${2:-$ADMIN}"
 
+valid_user(){ [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
+valid_user "$CHILD" || { echo "ERRO: nome de usuário inválido: '$CHILD'"; exit 1; }
+valid_user "$ADMIN" || { echo "ERRO: nome de administrador inválido: '$ADMIN'"; exit 1; }
+
 echo "childguard: instalando (criança=$CHILD, admin=$ADMIN)"
 
 # pré-requisitos
 command -v python3   >/dev/null || { echo "ERRO: python3 ausente no host"; exit 1; }
 id "$CHILD"          >/dev/null 2>&1 || { echo "ERRO: usuário '$CHILD' não existe"; exit 1; }
+id "$ADMIN"          >/dev/null 2>&1 || { echo "ERRO: administrador '$ADMIN' não existe"; exit 1; }
 command -v loginctl  >/dev/null || { echo "ERRO: systemd-logind ausente"; exit 1; }
 
 # 1) binário do agente
@@ -45,7 +58,8 @@ install -o root -g root -m 0755 "$STAGE/childguard-agent" "$SBIN"
 say "agente -> $SBIN"
 
 # 2) diretórios de estado
-install -d -m 0755 "$ETC" "$PROFILES" "$LIB" "$LOG"
+install -d -m 0755 "$ETC" "$PROFILES" "$LOG"
+install -d -m 0700 "$LIB"
 say "diretórios -> $ETC, $LIB, $LOG"
 
 # 3) política da criança (não sobrescreve se já existe)

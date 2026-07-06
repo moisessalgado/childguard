@@ -10,7 +10,7 @@
 #
 set -euo pipefail
 
-CG_VERSION="0.1.0"
+CG_VERSION="0.6.0"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/childguard"
 CONFIG_FILE="$CONFIG_DIR/children.conf"
 
@@ -175,6 +175,21 @@ render_status(){    # render_status <perfil> ; lê assoc S
       "${S[used_min_today]}" "${S[limit_min]:-∞}" "${S[remaining_min]:--}"
     printf '  janela:   %s   enforcement=%s\n' \
       "${S[window_now]:--}" "${S[enforce]:--}"
+    if [ "${S[locked]:-no}" = yes ]; then
+      local lock_reason="${S[violation_reason]:--}"
+      [ "${S[manual_lock]:-no}" = yes ] && lock_reason="manual"
+      printf '  acesso:   %sbloqueado%s  motivo=%s\n' \
+        "$C_RED" "$C_RESET" "$lock_reason"
+    elif [ "${S[paused]:-no}" = yes ]; then
+      printf '  acesso:   %senforcement pausado%s\n' "$C_YEL" "$C_RESET"
+    elif [ "${S[grace_remaining_sec]:-0}" -gt 0 ] 2>/dev/null; then
+      local grace_min=$(( (${S[grace_remaining_sec]} + 59) / 60 ))
+      printf '  acesso:   %stolerância: ~%d min%s  motivo=%s\n' \
+        "$C_YEL" "$grace_min" "$C_RESET" "${S[violation_reason]:--}"
+    else
+      printf '  acesso:   %sliberado%s\n' "$C_GREEN" "$C_RESET"
+    fi
+    [ "${S[bonus_min]:-0}" != 0 ] && printf '  bônus:    %s min hoje\n' "${S[bonus_min]}"
   else
     printf '  %suso acumulado/limites: disponível após instalar o agente (childguard %s install)%s\n' \
       "$C_DIM" "$profile" "$C_RESET"
@@ -206,7 +221,7 @@ cmd_hours(){
   case "${1:-show}" in
     show|"") info "Horários permitidos (${CURRENT_PROFILE}):"; agent_call hours "$P_USER" ;;
     set) shift; [ $# -ge 2 ] || die "uso: hours set <dia> <HH:MM-HH:MM ...|off|all>
-  dia: mon|tue|wed|thu|fri|sat|sun|all"
+  dia: mon|tue|wed|thu|fri|sat|sun ou seg|ter|qua|qui|sex|sab|dom|all"
          agent_call hours "$P_USER" "$@" && info "horário atualizado." ;;
     *) die "uso: hours [show | set <dia> <janela...>]" ;;
   esac
@@ -225,8 +240,10 @@ cmd_lock(){   need_agent; agent_call lock   "$P_USER" >/dev/null && info "tela t
 cmd_unlock(){ need_agent; agent_call unlock "$P_USER" >/dev/null && info "liberado (enforcement segue ativo)."; }
 cmd_pause(){  need_agent; agent_call pause  "$P_USER" "${1:-30}"; }
 cmd_resume(){ need_agent; agent_call resume "$P_USER" >/dev/null && info "enforcement retomado."; }
-cmd_enforce(){ need_agent; agent_call enforce "$P_USER" "${1:-}"; }
-cmd_policy(){ need_agent; agent_call policy "$P_USER"; }
+cmd_enforce(){ need_agent
+  if [ $# -gt 0 ]; then agent_call enforce "$P_USER" "$1"; else agent_call enforce "$P_USER"; fi
+}
+cmd_policy(){ need_agent; agent_call policy "$P_USER" "$@"; }
 
 # ---- comandos de filtro web (via agente) --------------------------------
 cmd_dns(){ need_agent; agent_call dns "$@"; }
@@ -247,7 +264,9 @@ cmd_category(){ need_agent
 
 # ---- monitoramento / relatórios (via agente) ----------------------------
 cmd_report(){ need_agent; agent_call report "$P_USER" "${1:-today}"; }
-cmd_logs(){   need_agent; agent_call logs "${1:-}"; }
+cmd_logs(){   need_agent
+  if [ $# -gt 0 ]; then agent_call logs "$P_USER" "$1"; else agent_call logs "$P_USER"; fi
+}
 cmd_watch(){  need_agent
   while true; do
     clear 2>/dev/null || printf '\033c'
@@ -275,13 +294,13 @@ ${C_B}comandos por perfil:${C_RESET}
   ssh [cmd]              shell/cmd no host
 
   ${C_B}tempo & horário:${C_RESET}
-  hours [show|set <dia> <HH:MM-HH:MM ...|off|all>]   janelas permitidas
+  hours [show|set <dia> <HH:MM-HH:MM ...|off|all>]   janelas (aceita 23:00-01:00)
   limit [show|set <min>]                            limite diário (0=sem limite)
   bonus <min>                                       tempo extra só hoje
   lock | unlock                                     travar / liberar a tela agora
   pause [min] | resume                              suspender / retomar enforcement
   enforce <on|observe|off>                          modo de enforcement
-  policy                                            mostra a política (JSON)
+  policy [validate]                                 mostra ou valida a política JSON
 
   ${C_B}filtro web:${C_RESET}
   web [status]                                      resumo do filtro
@@ -322,7 +341,7 @@ run_for_profile(){
     pause)             cmd_pause "$@" ;;
     resume)            cmd_resume ;;
     enforce)           cmd_enforce "$@" ;;
-    policy)            cmd_policy ;;
+    policy)            cmd_policy "$@" ;;
     dns)               cmd_dns "$@" ;;
     web)               cmd_web "$@" ;;
     block)             cmd_block "$@" ;;

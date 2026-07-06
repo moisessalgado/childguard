@@ -12,6 +12,10 @@ Três pilares:
    (redes sociais/jogos/streaming) por horário, com anti-bypass de DoH.
 3. **Monitoramento** — sessão ativa/ociosa, apps, sites e histórico → relatórios.
 
+> **Estado do projeto:** protótipo em evolução. Consulte a
+> [auditoria e o roadmap](docs/ROADMAP.md) antes de usar o Childguard como
+> mecanismo de bloqueio confiável.
+
 ## Arquitetura
 
 - **Controlador** (`cli/childguard`): roda no PC dos pais (WSL). Lê os perfis e
@@ -56,7 +60,10 @@ childguard <perfil> lock | unlock | pause 60 | resume
 childguard <perfil> block <dominio> | allow <dominio>
 childguard <perfil> report today | week
 childguard --all status
+childguard <perfil> policy validate       # valida o schema sem aplicar mudanças
 ```
+
+Para validar o repositório localmente: `make check`.
 
 ## Instalação do controlador (WSL)
 
@@ -71,8 +78,10 @@ cp examples/children.conf ~/.config/childguard/children.conf   # e edite
 - [x] **Marco 2** — horários, limite de tempo, avisos e **lock real** (trava a tela
       via GNOME ScreenSaver + bloqueia a conta `usermod -L`, reconciliado por tick;
       a senha da criança não desbloqueia, só os pais). Instalador + systemd timer.
-      `enforce on|observe|off`, `lock/unlock`, `hours`, `limit`, `bonus`, `pause/resume`.
-      Atualizações sem senha via `selfupdate`.
+      `enforce on|observe|off`, `lock/unlock`, `hours`, `limit`, `bonus`, `pause/resume`,
+      tolerância antes do bloqueio e opção de hibernar ao esgotar. Horários aceitam
+      aliases em português e intervalos noturnos como `23:00-01:00`.
+      Atualizações do agente exigem sudo interativo no host.
 - [x] **Marco 3** — filtro web: dnsmasq dedicado como resolvedor (com validação +
       rollback), blocklist adulto/apostas (~165k domínios, auto-refresh semanal),
       **SafeSearch** forçado (Google/YouTube/Bing/DDG), **categorias por horário**
@@ -101,4 +110,10 @@ O bloqueio é "fail-closed" (na dúvida, fica bloqueado; os pais sempre recupera
 Ferramenta **transparente**: a criança vê avisos e telas de bloqueio explicativas.
 O anti-bypass aplica fricção alta + visibilidade, não é um cofre inviolável.
 Use em equipamento que você administra, com o conhecimento da família.
-Desinstalar/rollback: veja `agent/install.sh` (a ser documentado no Marco 2).
+Desinstalar: `childguard <perfil> uninstall`. O fluxo libera somente locks de
+conta pertencentes ao Childguard e restaura o filtro antes de remover o agente.
+Para recuperação manual: `sudo usermod -U <usuario>`.
+
+Ao atualizar uma instalação anterior à versão 0.5.0, libere primeiro qualquer
+perfil bloqueado. Locks antigos não possuem marcador de ownership e não são
+desfeitos automaticamente; veja `docs/ROADMAP.md`.

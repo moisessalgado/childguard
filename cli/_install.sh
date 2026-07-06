@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # childguard — instalador (carregado pelo cli/childguard). Define cmd_install/cmd_uninstall.
 # Envia o payload do agente ao host e roda o instalador remoto com sudo (1x, interativo).
 
@@ -31,16 +32,7 @@ cmd_install(){
 
 cmd_update(){
   local profile="$1"
-  : "${P_HOST:?}"
-  local bin="$AGENT_DIR/sbin/childguard-agent"
-  [ -f "$bin" ] || die "binário do agente ausente em $bin"
-  # tenta atualização sem senha via selfupdate (agente já instalado e capaz)
-  if ssh "${SSH_OPTS[@]}" "$P_HOST" "cat > /tmp/childguard-agent.new" < "$bin" \
-     && cg_ssh "$P_HOST" "sudo -n $AGENT_BIN_REMOTE selfupdate /tmp/childguard-agent.new" 2>/dev/null; then
-    info "${C_GREEN}agente atualizado${C_RESET} (sem senha) em $P_HOST"
-    return 0
-  fi
-  info "selfupdate indisponível — fazendo instalação completa (pede senha):"
+  info "atualização segura requer sudo interativo no host:"
   cmd_install "$profile" update
 }
 
